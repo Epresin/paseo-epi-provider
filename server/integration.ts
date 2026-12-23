@@ -60,6 +60,7 @@ function serializeMcpServers(
  * 2. System prompt section injection (`event.systemPromptOptions.sections.paseo_system_prompt`)
  * 3. Exact submitted-user-entry ID correlation (for `revertToken`)
  * 4. `/paseo_tree` rewind command that validates target on active branch and honors `result.cancelled`
+ * 5. `/paseo_reload` command that reloads extensions, skills, prompts, themes, and context files
  */
 export function createIntegrationExtension(options: IntegrationExtensionOptions): IntegrationExtensionHandle {
   const dir = mkdtempSync(join(tmpdir(), "paseo-epi-ext-"));
@@ -195,6 +196,31 @@ export default function paseoEpiIntegration(pi) {
         pi.appendEntry("paseo_rewind", { targetId });
         ctx.ui.notify(
           COMMAND_RESULT_MARKER + JSON.stringify({ requestId, ok: true, targetId }),
+          "info",
+        );
+      } catch (err) {
+        ctx.ui.notify(
+          COMMAND_RESULT_MARKER + JSON.stringify({
+            requestId,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+          "error",
+        );
+      }
+    },
+  });
+
+  pi.registerCommand("paseo_reload", {
+    description: "Internal Paseo resource reload helper",
+    async handler(args, ctx) {
+      let requestId = "";
+      try {
+        const payload = decodePayload(args);
+        requestId = typeof payload.requestId === "string" ? payload.requestId : "";
+        await ctx.reload();
+        ctx.ui.notify(
+          COMMAND_RESULT_MARKER + JSON.stringify({ requestId, ok: true }),
           "info",
         );
       } catch (err) {

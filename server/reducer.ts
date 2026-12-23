@@ -387,6 +387,7 @@ export class EpiEventReducer {
           type: "compaction",
           status: "completed",
           trigger: event.reason === "manual" ? "manual" : "auto",
+          ...(typeof event.result?.tokensBefore === "number" ? { preTokens: event.result.tokensBefore } : {}),
         });
         return;
       }

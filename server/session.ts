@@ -16,6 +16,13 @@ import type {
   ProviderThinkingOption,
   ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
+import {
+  executeBuiltinCommand,
+  makeBuiltinOutputId,
+  mergeBuiltinCommands,
+  parseBuiltinCommandInput,
+  type ParsedBuiltinCommand,
+} from "./builtin-commands.js";
 import { replayActiveBranch } from "./history.js";
 import {
   createIntegrationExtension,
@@ -219,7 +226,7 @@ interface PendingDialog {
   readonly timer?: ReturnType<typeof setTimeout>;
 }
 
-interface PendingTreeCommand {
+interface PendingBridgeCommand {
   readonly resolve: (result: { ok: boolean; error?: string }) => void;
   readonly timer: ReturnType<typeof setTimeout>;
 }
@@ -276,7 +283,7 @@ export class EpiSession {
   private pendingSettledMessages: EpiAgentMessage[] | null = null;
   private pendingSteerSubmissions: Array<{ text: string; clientMessageId?: string }> = [];
   private pendingDialogs = new Map<string, PendingDialog>();
-  private pendingTreeCommands = new Map<string, PendingTreeCommand>();
+  private pendingBridgeCommands = new Map<string, PendingBridgeCommand>();
 
   /**
    * Ordered output queue: while async image materialization is in flight, subsequent timeline
@@ -418,14 +425,7 @@ export class EpiSession {
 
       this.state = state;
       this.availableModels = modelsResp.models ?? [];
-      this.commands = (commandsResp.commands ?? [])
-        .filter((c) => c.name !== "paseo_tree")
-        .map((c) => ({
-          name: c.name,
-          description: c.description ?? "",
-          ...(c.input?.hint ? { argumentHint: c.input.hint } : {}),
-          kind: c.source === "skill" ? "skill" : "command",
-        }));
+      this.commands = mergeBuiltinCommands(commandsResp.commands ?? []);
 
       this.tasks.setEpiSessionId(state.sessionId);
 
@@ -652,6 +652,35 @@ export class EpiSession {
           });
           return;
         }
+      }
+
+      const builtinCommand = parseBuiltinCommandInput(prompt);
+      if (builtinCommand) {
+        const turnId = `turn-${randomUUID()}`;
+        this.activeTurnId = turnId;
+        this.activeTurnStarted = false;
+        this.activeClientMessageId = prompt.clientMessageId;
+        this.pendingSettledMessages = null;
+        this.pendingSteerSubmissions = [];
+        this.reducer.beginTurn();
+        this.turnMetrics.start();
+        this.startUsagePolling();
+
+        this.emitOrdered({
+          type: "session.prompt_result",
+          sessionId: this.sessionId,
+          clientMessageId: prompt.clientMessageId,
+          result: { type: "turn", turnId },
+        });
+        this.emitOrdered({
+          type: "session.turn",
+          sessionId: this.sessionId,
+          turnId,
+          state: "started",
+        });
+
+        void this.runBuiltinCommand(builtinCommand, turnId);
+        return;
       }
 
       const isCommand = prompt.input.type === "command";
@@ -1047,17 +1076,17 @@ export class EpiSession {
       const encoded = Buffer.from(JSON.stringify({ targetId, requestId }), "utf8").toString("base64url");
       const resultPromise = new Promise<{ ok: boolean; error?: string }>((resolve) => {
         const timer = setTimeout(() => {
-          this.pendingTreeCommands.delete(requestId);
+          this.pendingBridgeCommands.delete(requestId);
           resolve({ ok: false, error: "EPI rewind timed out" });
         }, 15_000);
-        this.pendingTreeCommands.set(requestId, { resolve, timer });
+        this.pendingBridgeCommands.set(requestId, { resolve, timer });
       });
 
       const onAbort = () => {
-        const pending = this.pendingTreeCommands.get(requestId);
+        const pending = this.pendingBridgeCommands.get(requestId);
         if (pending) {
           clearTimeout(pending.timer);
-          this.pendingTreeCommands.delete(requestId);
+          this.pendingBridgeCommands.delete(requestId);
           pending.resolve({ ok: false, error: "EPI rewind cancelled" });
         }
       };
@@ -1080,10 +1109,10 @@ export class EpiSession {
         }
         this.emitOrdered({ type: "request.completed", requestId });
       } catch (err) {
-        const pending = this.pendingTreeCommands.get(requestId);
+        const pending = this.pendingBridgeCommands.get(requestId);
         if (pending) {
           clearTimeout(pending.timer);
-          this.pendingTreeCommands.delete(requestId);
+          this.pendingBridgeCommands.delete(requestId);
         }
         if (!signal?.aborted) {
           this.emitOrdered({
@@ -1150,7 +1179,7 @@ export class EpiSession {
       this.rewinding ||
       this.inFlightSteers.size > 0 ||
       this.pendingDialogs.size > 0 ||
-      this.pendingTreeCommands.size > 0 ||
+      this.pendingBridgeCommands.size > 0 ||
       this.pendingSteerSubmissions.length > 0 ||
       this.pendingOutput !== null ||
       this.tasks.hasActiveWork()
@@ -1217,7 +1246,7 @@ export class EpiSession {
     // so child cancellation/close events are not dropped by safeEmit.
     this.stopUsagePolling();
     this.clearPendingDialogs(false);
-    this.rejectPendingTreeCommands("Session closed");
+    this.rejectPendingBridgeCommands("Session closed");
     this.activeClientMessageId = null;
     this.pendingSteerSubmissions = [];
     await this.tasks.closeAll();
@@ -1258,7 +1287,7 @@ export class EpiSession {
   private async cleanupOnAbortOrFailure(): Promise<void> {
     this.stopUsagePolling();
     this.clearPendingDialogs(false);
-    this.rejectPendingTreeCommands("Session failed to open");
+    this.rejectPendingBridgeCommands("Session failed to open");
     this.activeClientMessageId = null;
     this.pendingSteerSubmissions = [];
     await this.tasks.closeAll();
@@ -1293,7 +1322,7 @@ export class EpiSession {
         if (this.closing) return;
         this.stopUsagePolling();
         this.clearPendingDialogs(true);
-        this.rejectPendingTreeCommands(event.error);
+        this.rejectPendingBridgeCommands(event.error);
         this.activeTurnId = null;
         this.activeTurnStarted = false;
         this.activeClientMessageId = null;
@@ -1585,14 +1614,122 @@ export class EpiSession {
     try {
       const parsed = JSON.parse(rawJson) as { requestId?: string; ok?: boolean; error?: string };
       if (!parsed.requestId) return;
-      const pending = this.pendingTreeCommands.get(parsed.requestId);
+      const pending = this.pendingBridgeCommands.get(parsed.requestId);
       if (!pending) return;
       clearTimeout(pending.timer);
-      this.pendingTreeCommands.delete(parsed.requestId);
+      this.pendingBridgeCommands.delete(parsed.requestId);
       pending.resolve({ ok: Boolean(parsed.ok), error: parsed.error });
     } catch {
       // Ignore malformed marker.
     }
+  }
+
+  private async runBuiltinCommand(command: ParsedBuiltinCommand, turnId: string): Promise<void> {
+    try {
+      await executeBuiltinCommand(command, turnId, {
+        cwd: this.config.cwd,
+        taskBridgeSupported: this.taskBridgeSupported,
+        getStateSnapshot: () => this.state,
+        getAvailableModelsSnapshot: () => this.availableModels,
+        setAvailableModels: (models) => {
+          this.availableModels = models;
+        },
+        updateState: (patch) => {
+          if (this.state) {
+            this.state = { ...this.state, ...patch };
+          }
+        },
+        requestRpc: async <T = unknown>(
+          payload: Record<string, unknown> & { type: string },
+          options?: { timeoutMs?: number | null },
+        ): Promise<T> => {
+          if (!this.rpc || !this.rpc.isAlive) {
+            throw new Error("EPI session is not running");
+          }
+          return this.rpc.request<T>(payload, options);
+        },
+        refreshStateAndConfig: (checkPersistence) => this.refreshStateAndConfig(checkPersistence),
+        refreshCommandsAndModels: () => this.refreshCommandsAndModels(),
+        pollUsage: (id) => this.pollUsageOnce(id),
+        runReloadBridge: () => this.runReloadBridgeCommand(),
+        emitAssistantMessage: (text) => {
+          if (this.closed || this.activeTurnId !== turnId) return;
+          const id = makeBuiltinOutputId("builtin-cmd");
+          this.emitOrdered({
+            type: "timeline.item",
+            sessionId: this.sessionId,
+            item: { id, type: "assistant_message", text, messageId: id },
+          });
+        },
+        fallbackThinkingLevels: () =>
+          resolveThinkingConfigForModel(this.state?.model).thinkingOptions.map((o) => o.id as EpiThinkingLevel),
+      });
+    } catch (err) {
+      if (!this.closed && this.activeTurnId === turnId) {
+        this.failTurn(turnId, err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
+    if (!this.closed && this.activeTurnId === turnId) {
+      this.completeTurn(turnId, []);
+    }
+  }
+
+  private async runReloadBridgeCommand(): Promise<{ ok: boolean; error?: string }> {
+    if (!this.rpc || !this.rpc.isAlive) {
+      return { ok: false, error: "EPI session is not running" };
+    }
+    const requestId = `reload-${randomUUID()}`;
+    const encoded = Buffer.from(JSON.stringify({ requestId }), "utf8").toString("base64url");
+    const resultPromise = new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingBridgeCommands.delete(requestId);
+        resolve({ ok: false, error: "EPI reload timed out" });
+      }, 30_000);
+      this.pendingBridgeCommands.set(requestId, { resolve, timer });
+    });
+
+    try {
+      await this.rpc.request({ type: "prompt", message: `/paseo_reload ${encoded}` }, { timeoutMs: 30_000 });
+      return await resultPromise;
+    } catch (err) {
+      const pending = this.pendingBridgeCommands.get(requestId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingBridgeCommands.delete(requestId);
+      }
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private async refreshCommandsAndModels(): Promise<void> {
+    if (!this.rpc || !this.rpc.isAlive || this.closed) return;
+    const [nextState, modelsResp, commandsResp] = await Promise.all([
+      this.rpc.request<EpiSessionState>({ type: "get_state" }, { timeoutMs: 10_000 }).catch(() => null),
+      this.rpc
+        .request<{ models?: EpiModel[] }>({ type: "get_available_models" }, { timeoutMs: 15_000 })
+        .catch(() => null),
+      this.rpc
+        .request<{ commands?: EpiSlashCommand[] }>({ type: "get_commands" }, { timeoutMs: 15_000 })
+        .catch(() => null),
+    ]);
+    if (this.closed) return;
+    if (nextState) this.state = nextState;
+    if (modelsResp?.models) this.availableModels = modelsResp.models;
+    if (commandsResp?.commands) {
+      this.commands = mergeBuiltinCommands(commandsResp.commands);
+      this.emitOrdered({
+        type: "session.commands",
+        sessionId: this.sessionId,
+        commands: this.commands,
+      });
+    }
+    this.emitOrdered({
+      type: "session.config",
+      sessionId: this.sessionId,
+      config: this.buildConfigState(),
+    });
   }
 
   private completeTurn(turnId: string, messages: EpiAgentMessage[]): void {
@@ -1692,12 +1829,12 @@ export class EpiSession {
     this.pendingDialogs.clear();
   }
 
-  private rejectPendingTreeCommands(reason: string): void {
-    for (const pending of this.pendingTreeCommands.values()) {
+  private rejectPendingBridgeCommands(reason: string): void {
+    for (const pending of this.pendingBridgeCommands.values()) {
       clearTimeout(pending.timer);
       pending.resolve({ ok: false, error: reason });
     }
-    this.pendingTreeCommands.clear();
+    this.pendingBridgeCommands.clear();
   }
 
   private startUsagePolling(): void {

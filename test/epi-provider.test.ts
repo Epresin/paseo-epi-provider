@@ -3,10 +3,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderEvent, ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  EPI_BUILTIN_SLASH_COMMANDS,
+  mergeBuiltinCommands,
+  parseAutoCompactMode,
+  parseBuiltinCommandInput,
+} from "../server/builtin-commands.js";
 import { createEpiConnection } from "../server/connection.js";
 import { extractActiveBranch, replayActiveBranch } from "../server/history.js";
 import { splitToolResultImages } from "../server/images.js";
-import { createIntegrationExtension, MARKER_SUBMITTED_USER_ENTRY } from "../server/integration.js";
+import {
+  createIntegrationExtension,
+  MARKER_COMMAND_RESULT,
+  MARKER_SUBMITTED_USER_ENTRY,
+} from "../server/integration.js";
 import { formatDuration } from "../server/metrics.js";
 import { createEpiProvider } from "../server/provider.js";
 import { EpiEventReducer } from "../server/reducer.js";
@@ -122,6 +132,7 @@ describe("EPI tool mappings, metrics, images, thinking, and integration", () => 
       expect(code).not.toContain("auth: 'none'");
       expect(code).toContain("http://127.0.0.1:9999/mcp");
       expect(code).toContain("getBranch");
+      expect(code).toContain("paseo_reload");
     } finally {
       ext.cleanup();
     }
@@ -1097,6 +1108,299 @@ function handle(cmd) {
       scope: "conversation",
     });
     await waitUntil(() => events.some((e) => e.type === "request.failed" && e.requestId === "rev-busy"), 3_000, "rewind blocked");
+    await conn.close();
+  });
+
+  it("merges built-in EPI slash commands, strips internal bridge commands, and executes all built-in commands", async () => {
+    // Unit checks for merging and parsing
+    const merged = mergeBuiltinCommands([
+      { name: "paseo_tree", description: "internal", source: "extension" },
+      { name: "paseo_reload", description: "internal", source: "extension" },
+      { name: "deploy", description: "Deploy app", source: "extension", input: { hint: "<env>" } },
+      { name: "skill:review", description: "Review PR", source: "skill" },
+    ]);
+    const names = merged.map((c) => c.name);
+    for (const builtin of EPI_BUILTIN_SLASH_COMMANDS) {
+      expect(names).toContain(builtin.name);
+    }
+    expect(names).not.toContain("paseo_tree");
+    expect(names).not.toContain("paseo_reload");
+    expect(merged.find((c) => c.name === "deploy")).toMatchObject({ argumentHint: "<env>", kind: "command" });
+    expect(merged.find((c) => c.name === "skill:review")).toMatchObject({ kind: "skill" });
+
+    expect(
+      parseBuiltinCommandInput({
+        clientMessageId: "c1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "  /COMPACT   keep auth details " }] },
+      }),
+    ).toEqual({ name: "compact", args: "keep auth details" });
+    expect(
+      parseBuiltinCommandInput({
+        clientMessageId: "c2",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "text", text: "/compact" },
+            { type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" },
+          ],
+        },
+      }),
+    ).toBeNull();
+    expect(parseAutoCompactMode("")).toBe("toggle");
+    expect(parseAutoCompactMode("ON")).toBe(true);
+    expect(parseAutoCompactMode("disable")).toBe(false);
+    expect(parseAutoCompactMode("invalid")).toBe("unknown");
+
+    // Full session integration test for every built-in slash command
+    const dir = makeTempDir("paseo-epi-builtins-");
+    const sessionLogPath = join(dir, "session.jsonl");
+    writeFileSync(sessionLogPath, '{"type":"session","id":"epi-fake-1"}\n');
+
+    const launch = writeFakeEpiScript(
+      dir,
+      `
+state.autoCompactionEnabled = true;
+state.sessionName = "Initial Name";
+const models = [
+  state.model,
+  { provider: "anthropic", id: "claude-sonnet", name: "Claude Sonnet", reasoning: true, contextWindow: 200000 },
+];
+let reloaded = false;
+let compactShouldFail = false;
+function handle(cmd) {
+  switch (cmd.type) {
+    case "get_state":
+      send({ id: cmd.id, type: "response", command: "get_state", success: true, data: state });
+      return;
+    case "get_available_models":
+      send({ id: cmd.id, type: "response", command: "get_available_models", success: true, data: { models } });
+      return;
+    case "get_available_thinking_levels":
+      send({ id: cmd.id, type: "response", command: "get_available_thinking_levels", success: true, data: { levels: ["off", "low", "medium", "high"] } });
+      return;
+    case "get_commands":
+      send({
+        id: cmd.id,
+        type: "response",
+        command: "get_commands",
+        success: true,
+        data: {
+          commands: [
+            { name: "paseo_tree", description: "internal", source: "extension" },
+            { name: "paseo_reload", description: "internal", source: "extension" },
+            ...(reloaded ? [{ name: "fresh_ext", description: "Newly reloaded", source: "extension" }] : []),
+          ],
+        },
+      });
+      return;
+    case "subscribe_background_tasks":
+      send({ id: cmd.id, type: "response", command: "subscribe_background_tasks", success: true, data: { enabled: true, sessionId: state.sessionId, tasks: [], hasPendingWork: false } });
+      return;
+    case "get_background_tasks":
+      send({
+        id: cmd.id,
+        type: "response",
+        command: "get_background_tasks",
+        success: true,
+        data: {
+          sessionId: state.sessionId,
+          tasks: [
+            {
+              taskId: "t1",
+              receiptId: "r1",
+              toolCallId: "tc1",
+              tool: "subagent",
+              status: "running",
+              deliveryState: "pending",
+              startedAt: 1,
+              title: "Audit API",
+              model: "claude-sonnet",
+              inspectable: true,
+            },
+          ],
+          hasPendingWork: true,
+        },
+      });
+      return;
+    case "get_session_stats":
+      send({
+        id: cmd.id,
+        type: "response",
+        command: "get_session_stats",
+        success: true,
+        data: {
+          tokens: { input: 1200, output: 300, cacheRead: 400, total: 1900 },
+          cost: 0.0123,
+          toolCalls: 4,
+          contextUsage: { tokens: 12000, contextWindow: 128000, percent: 9.375 },
+        },
+      });
+      return;
+    case "compact":
+      if (compactShouldFail) {
+        send({ id: cmd.id, type: "response", command: "compact", success: false, error: "Nothing to compact" });
+        return;
+      }
+      compactShouldFail = true;
+      send({ type: "compaction_start", reason: "manual" });
+      send({ type: "compaction_end", reason: "manual", result: { tokensBefore: 42000 }, aborted: false });
+      send({ id: cmd.id, type: "response", command: "compact", success: true, data: { tokensBefore: 42000 } });
+      return;
+    case "set_auto_compaction":
+      state.autoCompactionEnabled = Boolean(cmd.enabled);
+      send({ id: cmd.id, type: "response", command: "set_auto_compaction", success: true, data: {} });
+      return;
+    case "set_model": {
+      const found = models.find((m) => m.provider === cmd.provider && m.id === cmd.modelId);
+      if (!found) {
+        send({ id: cmd.id, type: "response", command: "set_model", success: false, error: "Model not found" });
+        return;
+      }
+      state.model = found;
+      send({ id: cmd.id, type: "response", command: "set_model", success: true, data: found });
+      return;
+    }
+    case "set_thinking_level":
+      state.thinkingLevel = cmd.level;
+      send({ id: cmd.id, type: "response", command: "set_thinking_level", success: true, data: {} });
+      return;
+    case "set_session_name":
+      state.sessionName = cmd.name;
+      send({ id: cmd.id, type: "response", command: "set_session_name", success: true, data: {} });
+      return;
+    case "export_html":
+      send({ id: cmd.id, type: "response", command: "export_html", success: true, data: { path: cmd.outputPath ?? ${JSON.stringify(join(dir, "exported.html"))} } });
+      return;
+    case "get_last_assistant_text":
+      send({ id: cmd.id, type: "response", command: "get_last_assistant_text", success: true, data: { text: "Final answer text" } });
+      return;
+    case "prompt":
+      if (cmd.message.startsWith("/paseo_reload ")) {
+        const encoded = cmd.message.slice("/paseo_reload ".length).trim();
+        const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+        reloaded = true;
+        send({
+          type: "extension_ui_request",
+          id: "reload-notify",
+          method: "notify",
+          message: ${JSON.stringify(MARKER_COMMAND_RESULT)} + JSON.stringify({ requestId: payload.requestId, ok: true }),
+        });
+        send({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "handled" } });
+        return;
+      }
+      send({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "handled" } });
+      return;
+  }
+}
+`,
+    );
+
+    const conn = createEpiConnection(launch, CAPS);
+    const events: ProviderEvent[] = [];
+    conn.onEvent((e) => events.push(e));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-builtins",
+      sessionId: "paseo-b1",
+      config: { cwd: dir, persist: true, env: {}, mcpServers: {}, settings: {} },
+      history: "skip",
+    });
+    await waitUntil(() => events.some((e) => e.type === "session.ready" && e.requestId === "open-builtins"), 5_000, "ready");
+
+    const openCommandsEv = events.find((e) => e.type === "session.commands");
+    expect(openCommandsEv?.type === "session.commands" ? openCommandsEv.commands.map((c) => c.name) : []).toEqual(
+      EPI_BUILTIN_SLASH_COMMANDS.map((c) => c.name),
+    );
+
+    async function runCmd(clientMessageId: string, name: string, args = ""): Promise<ProviderEvent[]> {
+      const start = events.length;
+      await conn.send({
+        type: "session.prompt",
+        sessionId: "paseo-b1",
+        prompt: { clientMessageId, delivery: "auto", input: { type: "command", name, arguments: args } },
+      });
+      await waitUntil(
+        () => events.slice(start).some((e) => e.type === "session.turn" && e.state === "completed"),
+        5_000,
+        `command ${name}`,
+      );
+      return events.slice(start);
+    }
+
+    function assistantTexts(slice: ProviderEvent[]): string[] {
+      return slice
+        .filter((e): e is Extract<ProviderEvent, { type: "timeline.item" }> => e.type === "timeline.item" && e.item.type === "assistant_message")
+        .map((e) => (e.item.type === "assistant_message" ? e.item.text : ""));
+    }
+
+    // 1. /compact succeeds and includes preTokens, then second /compact surfaces error cleanly.
+    const compactOk = await runCmd("cmd-compact-1", "compact", "keep auth");
+    expect(
+      compactOk.some(
+        (e) =>
+          e.type === "timeline.item" &&
+          e.item.type === "compaction" &&
+          e.item.status === "completed" &&
+          e.item.trigger === "manual" &&
+          e.item.preTokens === 42000,
+      ),
+    ).toBe(true);
+    const compactErr = await runCmd("cmd-compact-2", "compact");
+    expect(assistantTexts(compactErr).join("\n")).toContain("[Error] Failed to compact context: Nothing to compact");
+
+    // 2. /autocompact toggle -> disabled, on -> enabled, invalid -> usage.
+    expect(assistantTexts(await runCmd("cmd-ac-1", "autocompact")).join("\n")).toBe("Auto-compaction disabled.");
+    expect(assistantTexts(await runCmd("cmd-ac-2", "autocompact", "on")).join("\n")).toBe("Auto-compaction enabled.");
+    expect(assistantTexts(await runCmd("cmd-ac-3", "autocompact", "bogus")).join("\n")).toContain("Usage: /autocompact");
+
+    // 3. /model list and switch updates session.config.
+    expect(assistantTexts(await runCmd("cmd-m-1", "model")).join("\n")).toContain("Current model: test/m1");
+    const modelSwitch = await runCmd("cmd-m-2", "model", "claude-sonnet");
+    expect(assistantTexts(modelSwitch).join("\n")).toBe("Model set to anthropic/claude-sonnet.");
+    expect(
+      modelSwitch.some((e) => e.type === "session.config" && e.config.model === "anthropic/claude-sonnet"),
+    ).toBe(true);
+
+    // 4. /thinking list, set, and invalid level.
+    expect(assistantTexts(await runCmd("cmd-th-1", "thinking")).join("\n")).toContain("Available: off, low, medium, high");
+    const thSet = await runCmd("cmd-th-2", "thinking", "low");
+    expect(assistantTexts(thSet).join("\n")).toBe("Thinking level set to low.");
+    expect(thSet.some((e) => e.type === "session.config" && e.config.thinkingOption === "low")).toBe(true);
+    expect(assistantTexts(await runCmd("cmd-th-3", "thinking", "ultra")).join("\n")).toContain("Unsupported thinking level");
+
+    // 5. /name read and update.
+    expect(assistantTexts(await runCmd("cmd-n-1", "name")).join("\n")).toBe("Session name: Initial Name");
+    expect(assistantTexts(await runCmd("cmd-n-2", "name", "Sprint 4")).join("\n")).toBe('Session renamed to "Sprint 4".');
+
+    // 6. /session info & stats.
+    const sessText = assistantTexts(await runCmd("cmd-s-1", "session")).join("\n");
+    expect(sessText).toContain("ID: epi-fake-1");
+    expect(sessText).toContain("Model: anthropic/claude-sonnet");
+    expect(sessText).toContain("Cost: $0.0123");
+
+    // 7. /tasks lists running tasks.
+    expect(assistantTexts(await runCmd("cmd-t-1", "tasks")).join("\n")).toContain("[running] Audit API");
+
+    // 8. /export HTML and JSONL.
+    expect(assistantTexts(await runCmd("cmd-e-1", "export")).join("\n")).toContain("exported.html");
+    const jsonlOut = join(dir, "copied.jsonl");
+    expect(assistantTexts(await runCmd("cmd-e-2", "export", "copied.jsonl")).join("\n")).toContain(jsonlOut);
+    expect(readFileSync(jsonlOut, "utf8")).toContain("epi-fake-1");
+
+    // 9. /copy returns last assistant text.
+    expect(assistantTexts(await runCmd("cmd-cp-1", "copy")).join("\n")).toBe("Final answer text");
+
+    // 10. /reload triggers bridge and republishes updated session.commands.
+    const reloadEvents = await runCmd("cmd-rl-1", "reload");
+    expect(assistantTexts(reloadEvents).join("\n")).toContain("Reloaded EPI");
+    const refreshedCmds = reloadEvents.find((e) => e.type === "session.commands");
+    expect(refreshedCmds?.type === "session.commands" ? refreshedCmds.commands.map((c) => c.name) : []).toContain(
+      "fresh_ext",
+    );
+
     await conn.close();
   });
 });

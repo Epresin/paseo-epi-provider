@@ -11,6 +11,7 @@ Registers provider ID `epi` so it can coexist alongside Paseo's built-in `pi` pr
 - Background task lifecycle coordination: same-turn receipt merging, cross-turn result cards, wait-progress merging, background image materialization, and authoritative `session.can_stop_runtime`.
 - Full session persistence, branch-aware history replay (including historical summary subagent reconstruction), cross-directory resume, mid-turn steering, extension UI dialogs, and conversation rewind via `/paseo_tree`.
 - Built-in EPI MCP registration (`stdio` and Streamable HTTP) and system prompt injection.
+- Built-in EPI slash commands (`/compact`, `/autocompact`, `/model`, `/thinking`, `/name`, `/session`, `/tasks`, `/export`, `/copy`, `/reload`) merged alongside extension, prompt, and skill commands.
 
 ## Requirements
 

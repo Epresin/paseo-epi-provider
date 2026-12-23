@@ -240,7 +240,17 @@ export type EpiRpcEvent =
       isError?: boolean;
     }
   | { type: "compaction_start"; reason?: string }
-  | { type: "compaction_end"; reason?: string; errorMessage?: string; aborted?: boolean }
+  | {
+      type: "compaction_end";
+      reason?: string;
+      result?: {
+        summary?: string;
+        tokensBefore?: number;
+        estimatedTokensAfter?: number;
+      };
+      errorMessage?: string;
+      aborted?: boolean;
+    }
   | { type: "agent_end"; messages?: EpiAgentMessage[]; willRetry?: boolean }
   | { type: "agent_settled"; aborted?: boolean }
   | {
