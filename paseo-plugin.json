@@ -1,0 +1,8 @@
+{
+  "id": "epi-provider",
+  "name": "EPI Provider",
+  "description": "Native Paseo provider for EPI (personal Pi fork) with live subagent subsessions, background task merging, and native tool rendering.",
+  "requirements": {
+    "paseo": ">=0.22.0"
+  }
+}
